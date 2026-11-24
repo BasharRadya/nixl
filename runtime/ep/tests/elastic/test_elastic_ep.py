@@ -735,7 +735,15 @@ def run_eager(
                 y[slots[valid].long()] = case.pre_combine_data(meta[chunk, 0])[valid]
         else:
             y = case.combine_input(meta[:, 0], recv_idx, num_recv)
-        combined, _ = launch(buffer, "combine", mode, x=y, handle=handle, bias=bias)
+        # Alternate destinations across active ranks to verify rank-local selection.
+        output_alias = (
+            y.new_empty((topk_idx.shape[0], case.hidden))
+            if not expanded and phase.index(me) % 2 == 0
+            else None
+        )
+        combined, _ = launch(buffer, "combine", mode, x=y, handle=handle, bias=bias, output_alias=output_alias)
+        if output_alias is not None:
+            assert combined.data_ptr() == output_alias.data_ptr()
         del y
         ref = case.combine_reference(phase, topk_idx, bias, expanded=expanded)
         assert torch.equal(

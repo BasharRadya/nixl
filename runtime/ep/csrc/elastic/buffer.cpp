@@ -882,7 +882,8 @@ buffer::combine(const torch::Tensor& x,
                 const std::optional<EventHandle>& previous_event_before_epilogue,
                 bool async_with_compute_stream,
                 bool allocate_on_comm_stream,
-                bool use_expanded_layout) const {
+                bool use_expanded_layout,
+                const std::optional<torch::Tensor>& output_alias) const {
     const auto& topo = active_rank_topology();
 
     // Check data
@@ -921,6 +922,18 @@ buffer::combine(const torch::Tensor& x,
             EP_HOST_ASSERT(bias.size(0) == num_combined_tokens and bias.size(1) == hidden);
             bias_ptrs[i] = bias.data_ptr();
         }
+    }
+
+    if (output_alias.has_value()) {
+        // The epilogue writes dense BF16 rows into the destination.
+        EP_HOST_ASSERT(output_alias->dim() == 2);
+        EP_HOST_ASSERT(output_alias->size(0) == num_combined_tokens and output_alias->size(1) == hidden);
+        EP_HOST_ASSERT(output_alias->device() == x.device() and output_alias->is_contiguous());
+        EP_HOST_ASSERT(output_alias->scalar_type() == torch::kBFloat16);
+        // The raw write must agree with how PyTorch reads the stored values.
+        EP_HOST_ASSERT(not output_alias->is_neg());
+        // TMA requires 16-byte alignment, including for contiguous slices.
+        EP_HOST_ASSERT(reinterpret_cast<uintptr_t>(output_alias->data_ptr()) % sizeof(int4) == 0);
     }
 
     // Stream control
@@ -990,8 +1003,10 @@ buffer::combine(const torch::Tensor& x,
         use_expanded_layout, allow_multiple_reduction,
         comm_stream);
 
-    // Allocate output tensors
-    combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+    // Select the reduction destination.
+    combined_x = output_alias.has_value()
+        ? *output_alias
+        : torch::empty({num_combined_tokens, hidden}, x.options());
 
     // Combine pushed data
     stream_control_before_epilogue(previous_event_before_epilogue);
